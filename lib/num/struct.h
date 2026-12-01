@@ -24,6 +24,21 @@ STRUCT(araucaria_disk_config)
     uint64_t pool_budget_bytes;
 };
 
+// count products of n-limb residues modulo 2^(64 (n - 1)) + 1, each below the
+// modulus: element i of a, at a + i n, becomes its product with element i of b,
+// and b == a squares. Returns how many of the leading elements it multiplied,
+// leaving the rest as they were for araucaria. Called from several threads at once
+typedef uint64_t (*araucaria_pointwise_fn)(void * ctx, uint64_t * a, const uint64_t * b, uint64_t count, uint64_t n);
+
+STRUCT(araucaria_pointwise_config)
+{
+    // null leaves every pointwise product to araucaria
+    araucaria_pointwise_fn fn;
+    void * ctx;
+    // smallest n, in limbs, handed to fn
+    uint64_t n_min;
+};
+
 STRUCT(num)
 {
     uint64_t size;

@@ -11,6 +11,7 @@ PLACEHOLDER(num)
 
 void araucaria_disk_config_set(araucaria_disk_config_p config);
 bool araucaria_disk_config_is_set();
+void araucaria_pointwise_config_set(araucaria_pointwise_config_p config);
 
 void num_display_dec(num_p num);
 void num_display_dec_threads(num_p num, uint64_t threads);

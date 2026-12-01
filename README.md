@@ -146,9 +146,36 @@ product from the limbs it assembles, and the product of the first two has to
 equal the third; a mismatch aborts the same way. That covers everything between
 reading the operands and assembling the product, whichever layer did the damage:
 a wrong product of the right length included. It does not cover a product chunk
-that was assembled right and written wrong, a number damaged while it sat on
-disk between two operations, or a multiply whose arrays are in RAM, which is
-not checked at all.
+that was assembled right and written wrong, or a number damaged while it sat on
+disk between two operations. A multiply whose arrays are in RAM is checked the
+same way only while a [pointwise hook](#pointwise-hook) is set.
+
+### Pointwise hook
+
+Between its forward and inverse transforms, a Schönhage–Strassen multiply makes
+`K` independent products of `n`-limb residues modulo 2^(64(n−1)) + 1.
+`araucaria_pointwise_config_set` hands them to a function of the caller's, a GPU
+for instance, and araucaria does everything else:
+
+```c
+// element i of a, at a + i * n, becomes a_i * b_i modulo 2^(64 (n - 1)) + 1, and
+// b == a squares; returns how many of the leading elements it multiplied
+static uint64_t pointwise(void *ctx, uint64_t *a, const uint64_t *b, uint64_t count, uint64_t n);
+
+araucaria_pointwise_config_t hook = { .fn = pointwise, .ctx = NULL, .n_min = 9217 };
+araucaria_pointwise_config_set(&hook);
+```
+
+- Products of elements below `n_min` limbs stay with araucaria, as do the
+  multiplies inside one element's product.
+- Each element is below the modulus on the way in, its top limb 0 or else 1
+  with every other limb 0, and each product has to be on the way out.
+- Worker threads call the function at once, each with its own run of
+  consecutive elements. Whatever it leaves of a run, the elements past the count
+  it returns, araucaria multiplies itself, so a device that fails part way costs
+  only time.
+- Set it between multiplies, never during one; `{0}` turns it off.
+- While it is set, every product is checked by value as above, in RAM too.
 
 ## Saved numbers
 

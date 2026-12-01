@@ -255,6 +255,29 @@ bool araucaria_disk_config_is_set()
     return s_araucaria_disk_config.disk_path != NULL;
 }
 
+static araucaria_pointwise_config_t s_araucaria_pointwise_config;
+
+// Set between multiplications: one in flight reads it as it goes.
+void araucaria_pointwise_config_set(araucaria_pointwise_config_p config)
+{
+    s_araucaria_pointwise_config = *config;
+}
+
+static bool ssm_pointwise_hook_takes(uint64_t n)
+{
+    return (bool)((s_araucaria_pointwise_config.fn != nullptr) && (n >= s_araucaria_pointwise_config.n_min));
+}
+
+// RAM one worker reads second operands into, for one call of the pointwise hook
+constexpr uint64_t ssm_pointwise_hook_bytes = U64(8) * 1024 * 1024;
+
+// n-limb elements that fit in ssm_pointwise_hook_bytes, at least one
+static uint64_t ssm_pointwise_hook_elems(uint64_t n)
+{
+    uint64_t elems = ssm_pointwise_hook_bytes / (n * sizeof(uint64_t));
+    return elems ? elems : 1;
+}
+
 
 
 static void ssm_worker_range(
@@ -3917,8 +3940,10 @@ typedef struct
     num_p num_aux_1;
     num_p num_fft_1_next;
     num_p num_fft_2_next;
-    // one n-limb element of a disk backed num_fft_2, read for a staged block
+    // elem_count n-limb elements of a disk backed num_fft_2, read for a staged
+    // block or for the pointwise hook
     num_p num_elem_2;
+    uint64_t elem_count;
 } ssm_fft_inv_pointwise_t;
 
 static ssm_fft_inv_pointwise_t ssm_fft_inv_pointwise_create(
@@ -3939,6 +3964,7 @@ static ssm_fft_inv_pointwise_t ssm_fft_inv_pointwise_create(
     }
 
     bool elem = !sqr && num_fft_2->is_mmap;
+    uint64_t elem_count = elem ? (ssm_pointwise_hook_takes(n) ? ssm_pointwise_hook_elems(n) : 1) : 0;
     return (ssm_fft_inv_pointwise_t)
     {
         .num_fft_2 = num_fft_2,
@@ -3947,7 +3973,8 @@ static ssm_fft_inv_pointwise_t ssm_fft_inv_pointwise_create(
         .num_aux_1 = num_create_dirty(CLU_ARGS(n, 0)),
         .num_fft_1_next = num_create_dirty(CLU_ARGS(p_next->n * p_next->K, 0)),
         .num_fft_2_next = sqr ? nullptr : num_create_dirty(CLU_ARGS(p_next->n * p_next->K, 0)),
-        .num_elem_2 = elem ? num_create_dirty(CLU_ARGS(n, 0)) : nullptr,
+        .num_elem_2 = elem ? num_create_dirty(CLU_ARGS(elem_count * n, 0)) : nullptr,
+        .elem_count = elem_count,
     };
 }
 
@@ -3970,8 +3997,172 @@ static void ssm_fft_inv_pointwise_free(ssm_fft_inv_pointwise_t * pw)
     }
 }
 
-// num_stage non-null holds element b of the block at b*n; only the recursive
-// multiply runs staged
+// element b of a block, at x; num_stage non-null holds it at b*n, and only the
+// recursive multiply runs staged. pos_elem other than UINT64_MAX is where
+// num_elem_2 already holds its second operand
+static void ssm_fft_inv_pointwise_elem(
+    ssm_fft_inv_pointwise_t * pw,
+    num_p num_aux,
+    num_p num,
+    num_p num_stage,
+    uint64_t pos,
+    uint64_t n,
+    uint64_t x,
+    uint64_t b,
+    uint64_t pos_elem
+)
+{
+    uint64_t pos_x = (pos + x) * n;
+
+    if(num_stage && pw->sqr)
+    {
+        assert(pw->p_next)
+
+        num_ssm_sqr_wrap(
+            pw->num_aux_1,
+            num_aux,
+            pw->num_fft_1_next,
+            num_stage,
+            b * n,
+            pw->p_next
+        );
+        return;
+    }
+
+    if(num_stage)
+    {
+        assert(pw->p_next)
+
+        num_p num_2 = pw->num_fft_2;
+        uint64_t pos_2 = pos_x;
+        if(pw->num_elem_2)
+        {
+            if(pos_elem == UINT64_MAX)
+            {
+                num_block_read(pw->num_elem_2->chunk, pw->num_fft_2, pos_x, n);
+                pos_elem = 0;
+            }
+            num_2 = pw->num_elem_2;
+            pos_2 = pos_elem;
+        }
+
+        num_ssm_mul_wrap_at(
+            pw->num_aux_1,
+            num_aux,
+            pw->num_fft_1_next,
+            pw->num_fft_2_next,
+            num_stage,
+            b * n,
+            num_2,
+            pos_2,
+            pw->p_next
+        );
+        return;
+    }
+
+    if(pw->p_next && pw->sqr)
+    {
+        num_ssm_sqr_wrap(
+            pw->num_aux_1,
+            num_aux,
+            pw->num_fft_1_next,
+            num,
+            pos_x,
+            pw->p_next
+        );
+        return;
+    }
+
+    if(pw->p_next)
+    {
+        // NOLINTNEXTLINE(readability-suspicious-call-argument)
+        num_ssm_mul_wrap(
+            pw->num_aux_1,
+            num_aux,
+            pw->num_fft_1_next,
+            pw->num_fft_2_next,
+            num,
+            pw->num_fft_2,
+            pos_x,
+            pw->p_next
+        );
+        return;
+    }
+
+    if(pw->sqr)
+    {
+        num_ssm_sqr_mod_span(num_aux, num, pos_x, n);
+        return;
+    }
+
+    num_ssm_mul_mod_span(num_aux, num, pw->num_fft_2, pos_x, n);
+}
+
+// Hands the pointwise hook the count elements from x_0, the first at b_0 of a
+// non-null num_stage; reads their second operands into num_elem_2 first when it
+// is set. Returns how many of the leading ones the hook multiplied
+static uint64_t ssm_fft_inv_pointwise_hook(
+    ssm_fft_inv_pointwise_t * pw,
+    num_p num,
+    num_p num_stage,
+    uint64_t pos,
+    uint64_t n,
+    uint64_t x_0,
+    uint64_t b_0,
+    uint64_t count
+)
+{
+    uint64_t * dest = num_stage ? &num_stage->chunk[b_0 * n] : &num->chunk[(pos + x_0) * n];
+    const uint64_t * src = dest;
+    if(!pw->sqr)
+    {
+        src = &pw->num_fft_2->chunk[(pos + x_0) * n];
+        if(pw->num_elem_2)
+        {
+            num_block_read(pw->num_elem_2->chunk, pw->num_fft_2, (pos + x_0) * n, count * n);
+            src = pw->num_elem_2->chunk;
+        }
+    }
+
+    araucaria_pointwise_config_t config = s_araucaria_pointwise_config;
+    uint64_t done = config.fn(config.ctx, dest, src, count, n);
+    assert(done <= count)
+    return done;
+}
+
+// The count consecutive elements from x_0, the first at b_0 of a non-null
+// num_stage: through the pointwise hook in runs while it takes them, and what it
+// leaves of a run element by element
+static void ssm_fft_inv_pointwise_run(
+    ssm_fft_inv_pointwise_t * pw,
+    num_p num_aux,
+    num_p num,
+    num_p num_stage,
+    uint64_t pos,
+    uint64_t n,
+    uint64_t x_0,
+    uint64_t b_0,
+    uint64_t count
+)
+{
+    bool hook = ssm_pointwise_hook_takes(n);
+    bool elems = hook && (pw->num_elem_2 != nullptr);
+    uint64_t run = (elems && (pw->elem_count < count)) ? pw->elem_count : count;
+
+    for(uint64_t at = 0; at < count; at += run)
+    {
+        uint64_t len = (count - at) < run ? count - at : run;
+        uint64_t done = hook ? ssm_fft_inv_pointwise_hook(pw, num, num_stage, pos, n, x_0 + at, b_0 + at, len) : 0;
+
+        for(uint64_t b = at + done; b < at + len; b++)
+        {
+            uint64_t pos_elem = elems ? (b - at) * n : UINT64_MAX;
+            ssm_fft_inv_pointwise_elem(pw, num_aux, num, num_stage, pos, n, x_0 + b, b_0 + b, pos_elem);
+        }
+    }
+}
+
+// a first pass's blocks are consecutive elements (gl 1), so they can go to the hook
 static void ssm_fft_inv_pointwise_block(
     ssm_fft_inv_pointwise_t * pw,
     num_p num_aux,
@@ -3988,89 +4179,15 @@ static void ssm_fft_inv_pointwise_block(
     uint64_t width = U64(1) << r;
     uint64_t base = a + ((gl << r) * c);
 
+    if(gl == 1)
+    {
+        ssm_fft_inv_pointwise_run(pw, num_aux, num, num_stage, pos, n, base, 0, width);
+        return;
+    }
+
     for(uint64_t b = 0; b < width; b++)
     {
-        uint64_t x = base + (gl * b);
-        uint64_t pos_x = (pos + x) * n;
-
-        if(num_stage && pw->sqr)
-        {
-            assert(pw->p_next)
-
-            num_ssm_sqr_wrap(
-                pw->num_aux_1,
-                num_aux,
-                pw->num_fft_1_next,
-                num_stage,
-                b * n,
-                pw->p_next
-            );
-            continue;
-        }
-
-        if(num_stage)
-        {
-            assert(pw->p_next)
-
-            num_p num_2 = pw->num_fft_2;
-            uint64_t pos_2 = pos_x;
-            if(pw->num_elem_2)
-            {
-                num_block_read(pw->num_elem_2->chunk, pw->num_fft_2, pos_x, n);
-                num_2 = pw->num_elem_2;
-                pos_2 = 0;
-            }
-
-            num_ssm_mul_wrap_at(
-                pw->num_aux_1,
-                num_aux,
-                pw->num_fft_1_next,
-                pw->num_fft_2_next,
-                num_stage,
-                b * n,
-                num_2,
-                pos_2,
-                pw->p_next
-            );
-            continue;
-        }
-
-        if(pw->p_next && pw->sqr)
-        {
-            num_ssm_sqr_wrap(
-                pw->num_aux_1,
-                num_aux,
-                pw->num_fft_1_next,
-                num,
-                pos_x,
-                pw->p_next
-            );
-            continue;
-        }
-
-        if(pw->p_next)
-        {
-            // NOLINTNEXTLINE(readability-suspicious-call-argument)
-            num_ssm_mul_wrap(
-                pw->num_aux_1,
-                num_aux,
-                pw->num_fft_1_next,
-                pw->num_fft_2_next,
-                num,
-                pw->num_fft_2,
-                pos_x,
-                pw->p_next
-            );
-            continue;
-        }
-
-        if(pw->sqr)
-        {
-            num_ssm_sqr_mod_span(num_aux, num, pos_x, n);
-            continue;
-        }
-
-        num_ssm_mul_mod_span(num_aux, num, pw->num_fft_2, pos_x, n);
+        ssm_fft_inv_pointwise_elem(pw, num_aux, num, num_stage, pos, n, base + (gl * b), b, UINT64_MAX);
     }
 }
 
@@ -5585,7 +5702,7 @@ typedef struct
     uint64_t pos_init;
     uint64_t pos_max;
     uint64_t carry;
-    // residue collects the limbs a staged worker assembles, modulo ssm_check_prime
+    // residue collects the limbs the worker assembles, modulo ssm_check_prime
     bool check;
     uint64_t residue;
 } ssm_depad_worker_t;
@@ -5618,6 +5735,11 @@ static void * ssm_depad_worker(void * arg)
             end - pos,
             w->pos_max - pos
         );
+    }
+
+    if(w->check)
+    {
+        w->residue = ssm_check_span(&w->num_res->chunk[w->pos_init], w->pos_max - w->pos_init, w->pos_init);
     }
 
     w->carry = carry;
@@ -5698,8 +5820,8 @@ static void * ssm_depad_worker_staged(void * arg)
 // Blocks below this leave too little per worker to pay for the threads
 constexpr uint64_t ssm_depad_min_limbs_to_thread = 65536;
 
-// out_residue non-null needs a disk backed NUM, and receives the result modulo
-// ssm_check_prime, from the limbs as assembled
+// out_residue non-null receives the result modulo ssm_check_prime, from the limbs
+// as assembled
 static num_p num_ssm_depad_no_wrap_check(
     num_p num,
     ssm_params_p p,
@@ -5709,7 +5831,6 @@ static num_p num_ssm_depad_no_wrap_check(
 {
     CLU_HANDLER_IS_SAFE(num)
     assert(num)
-    assert(!out_residue || num->is_mmap)
 
     uint64_t target_count = (p->M * (p->K - 1)) + p->n;
     num_p num_res = num_create(CLU_ARGS(target_count, target_count));
@@ -5791,7 +5912,8 @@ num_p num_ssm_depad_no_wrap(num_p num, ssm_params_p p, uint64_t threads)
 }
 
 // num_aux->size >= 2 * n
-// a disk backed array leaves NUM modulo ssm_check_prime in out_residue
+// a disk backed array, or one the pointwise hook may multiply, leaves NUM modulo
+// ssm_check_prime in out_residue
 static num_p num_ssm_prepare_no_wrap(
     num_p num_aux,
     num_p num,
@@ -5809,7 +5931,8 @@ static num_p num_ssm_prepare_no_wrap(
 
     num_p num_fft = num_create_dirty(CLU_ARGS(p->n * p->K, 0));
 
-    num_ssm_fft_fwd_pad(num_aux, num_fft, num, p, num_fft->is_mmap ? out_residue : nullptr, threads);
+    bool check = num_fft->is_mmap || ssm_pointwise_hook_takes(p->n);
+    num_ssm_fft_fwd_pad(num_aux, num_fft, num, p, check ? out_residue : nullptr, threads);
 
     if(free_inputs)
     {
@@ -5853,8 +5976,9 @@ num_p num_mul_ssm(num_p num_1, num_p num_2, bool free_inputs, uint64_t threads)
     num_p num_fft_1 = num_ssm_prepare_no_wrap(num_aux_2, num_1, &p, free_inputs, &residue_1, threads);
     num_p num_fft_2 = num_ssm_prepare_no_wrap(num_aux_2, num_2, &p, free_inputs, &residue_2, threads);
 
-    // a disk backed transform has its product checked against the operands as read
-    bool check = num_fft_1->is_mmap;
+    // a disk backed transform, or one the pointwise hook may multiply, has its
+    // product checked against the operands as read
+    bool check = num_fft_1->is_mmap || ssm_pointwise_hook_takes(p.n);
 
     num_ssm_fft_inv_pointwise(num_aux_2, num_fft_1, num_fft_2, &p, threads);
     num_free(num_fft_2);
@@ -6369,7 +6493,7 @@ num_p num_sqr_ssm(num_p num, uint64_t threads)
     num_p num_aux_2 = num_create_dirty(CLU_ARGS(2 * p.n, 0));
     num_p num_fft = num_ssm_prepare_no_wrap(num_aux_2, num, &p, true, &residue, threads);
 
-    bool check = num_fft->is_mmap;
+    bool check = num_fft->is_mmap || ssm_pointwise_hook_takes(p.n);
 
     num_ssm_fft_inv_pointwise(num_aux_2, num_fft, num_fft, &p, threads);
     num_free(num_aux_2);
